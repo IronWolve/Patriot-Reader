@@ -34,7 +34,8 @@ final class Vault {
         Cipher cipher=Cipher.getInstance("AES/GCM/NoPadding");cipher.init(Cipher.ENCRYPT_MODE,key(site));
         String encrypted=Base64.encodeToString(cipher.doFinal(value.toString().getBytes("UTF-8")),Base64.NO_WRAP);
         if(!prefs(site).edit().putString("data",encrypted)
-            .putString("iv",Base64.encodeToString(cipher.getIV(),Base64.NO_WRAP)).commit())throw new Exception("Could not save login");
+            .putString("iv",Base64.encodeToString(cipher.getIV(),Base64.NO_WRAP))
+            .remove("clearWebsiteLogin").commit())throw new Exception("Could not save login");
         unreadable.clear();
     }
     synchronized JSONObject read(String site) {
@@ -46,9 +47,10 @@ final class Vault {
         }catch(Exception error){unreadable.add(site);return new JSONObject();}
     }
     synchronized boolean needsReset(String site){return !unreadable.isEmpty();}
+    boolean shouldClearWebsiteLogin(){return prefs(Policy.SITE).getBoolean("clearWebsiteLogin",false);}
     private void resetKey(String site)throws Exception{KeyStore store=KeyStore.getInstance("AndroidKeyStore");store.load(null);String alias="reader-session"+suffix(site);if(store.containsAlias(alias))store.deleteEntry(alias);}
     synchronized void clear(String site)throws Exception{
-        if(!prefs(site).edit().clear().commit())throw new Exception("Could not reset saved login");
+        if(!prefs(site).edit().clear().putBoolean("clearWebsiteLogin",true).commit())throw new Exception("Could not reset saved login");
         unreadable.clear();try{resetKey(site);}catch(Exception unavailable){unreadable.add(site);}
     }
 }

@@ -31,8 +31,18 @@ final class CacheStore {
             Files.write(temp.toPath(),bytes);Files.move(temp.toPath(),target.toPath(),java.nio.file.StandardCopyOption.REPLACE_EXISTING);trim();
         }catch(Exception ignored){} // Optional persistence must never discard fresh content.
     }
-    synchronized long size(){long sum=0;File[] files=root.listFiles();if(files!=null)for(File f:files)sum+=f.length();return sum;}
+    synchronized long size(){return size(root.listFiles());}
+    private long size(File[] files){long sum=0;if(files!=null)for(File f:files)sum+=f.length();return sum;}
     synchronized void setLimit(long bytes){limit=bytes;trim();}
-    private void trim(){File[] files=root.listFiles();if(files==null)return;Arrays.sort(files,Comparator.comparingLong(File::lastModified));long size=size();for(File f:files){if(size<=limit)break;long n=f.length();if(f.delete())size-=n;}}
-    synchronized long clear(){File[] files=root.listFiles();if(files==null)return root.exists()?-1:0;for(File f:files)f.delete();return root.listFiles()==null?-1:size();}
+    private void trim(){
+        File[] files=root.listFiles();long bytes=size(files);
+        if(bytes<=limit)return;
+        Arrays.sort(files,Comparator.comparingLong(File::lastModified));
+        for(File file:files){if(bytes<=limit)break;long stored=file.length();if(file.delete())bytes-=stored;}
+    }
+    synchronized long clear(){
+        File[] files=root.listFiles();if(files==null)return root.exists()?-1:0;
+        for(File file:files)file.delete();
+        File[] remaining=root.listFiles();return remaining==null?-1:size(remaining);
+    }
 }

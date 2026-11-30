@@ -36,8 +36,21 @@ final class ApiClient {
                 String message=data.optString("error",String.valueOf(result));if(message.isEmpty())message=String.valueOf(result);
                 throw new ApiError(message);
             }
+            if(method.equals("POST"))requireWriteConfirmation(path,data,result);
             return data;
         }finally{c.disconnect();}
+    }
+    static void requireWriteConfirmation(String path,JSONObject data,Object status)throws IOException{
+        if(Boolean.TRUE.equals(status)||"success".equals(status))return;
+        if(data.has("status"))throw new IOException("The website returned an unexpected write response. Check whether your action completed.");
+        if(path.equals("/api/v2/action/create_comment"))
+            requireReceipt(data.optJSONArray("comments"),"The website did not confirm the reply. Check the discussion before retrying.");
+        if(path.equals("/api/v2/action/create_message"))
+            requireReceipt(data.optJSONArray("messages"),"The website did not confirm the message. Check Sent before retrying.");
+    }
+    private static void requireReceipt(JSONArray receipts,String message)throws IOException{
+        JSONObject created=receipts==null?null:receipts.optJSONObject(0);
+        if(created==null||!created.optString("id").matches("[1-9][0-9]{0,18}"))throw new IOException(message);
     }
     JSONObject call(String site,String method,String path,JSONObject values,String expectedUser)throws Exception {
         if(!Policy.apiSite(site)||!Policy.apiAllowed(method,path))throw new IOException("Unsupported site operation");

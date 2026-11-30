@@ -64,7 +64,11 @@
   async function rpc(op,args={}){if(['api','login','logout','upload','website'].includes(op))args={site:state.site,...args};await ready;if(window.ReaderPreview)return window.ReaderPreview(op,args);return new Promise((resolve,reject)=>{
       const id=String(++requestCounter),userPaced=['login','website','export','extract','upload'].includes(op),timer=userPaced?null:setTimeout(()=>{pending.delete(id);reject(new Error('The request timed out. For posting, check your profile before retrying.'));},65000);
     const payload=JSON.stringify({id,op,args});if(payload.length>1024*1024){clearTimeout(timer);reject(new Error('This request is too large. Keep unsaved text open and reduce its size before retrying.'));return;}pending.set(id,{resolve,reject,timer});try{port.postMessage(payload);}catch(error){pending.delete(id);clearTimeout(timer);reject(error);}});}
-  const api=(path,params={},method='GET',expectedUser=state.username,site=state.site)=>rpc('api',{site,path,params,method,expectedUser});
+  function api(path,params={},method='GET',expectedUser=state.username,site=state.site){
+    const revision=voteRevision,request=rpc('api',{site,path,params,method,expectedUser});
+    if(method!=='GET'||!expectedUser)return request;
+    return request.then(result=>{reconcileReadVotes(result,expectedUser,revision);return result;});
+  }
   async function action(fn,node){if(node?.disabled)return;try{if(node)node.disabled=true;return await fn();}catch(e){toast(e.message);}finally{if(node?.isConnected)node.disabled=false;}}
   const ownKey=(name,user=state.username)=>`reader:${user.toLowerCase()||'guest'}:${name}`;
   const store=C.createStore(localStorage),publishing=new Set(),bookmarkMembership=new Map();
@@ -123,10 +127,10 @@
   function theme(){const dark=state.settings.theme==='dark'||state.settings.theme==='system'&&state.systemDark;document.documentElement.dataset.theme=dark?'dark':'light';document.documentElement.style.setProperty('--font',state.settings.textSize+'px');}
   async function saveSettings(){state.settings=C.normalizeSettings(state.settings);theme();await rpc('settings',state.settings);}
   function accountChanged(username,restored=null,needsReset=false){const previousUser=state.username;state.accountEpoch++;state.sessionNeedsReset=needsReset;state.username=username||'';if(previousUser!==state.username){pinFeeds.clear();nsfwRevealed.clear();}state.feedCursor=restored?.feedCursor||'';state.pinWarning='';if(state.site===C.SCORED&&previousUser!==state.username&&C.scoredFeedView(state.community))state.community=selectedCommunity();state.feed=restored?.feed||[];state.more=restored?.more||false;state.feedCached=restored?.feedCached||null;state.searchModel=null;state.profileModel=null;state.profileModels={};state.profileUser='';state.threadModel=null;state.inboxModel=null;state.inboxTab='all';state.savedModel=null;state.savedTab=state.username?'website':'device';state.message=null;state.blocked=readLocal(ownKey('blocked'),[]);state.stack=[];state.sequence++;navigate('feed',false);if(restored?.feed.length)restoreScroll(restored,state.sequence);loadAccountPreferences();syncWebsiteSaves(true);reconcileUploads();}
-  function navigation(page,push=true){if(state.page==='feed'){state.feedScroll=scrollY;state.feedAnchor=scrollAnchor();}activeListCleanup?.();activeListCleanup=null;replyCleanup?.();replyCleanup=null;restoreCleanup?.();restoreCleanup=null;closeDropdown();feedObserver.disconnect();feedBusy=false;feedLoad++;if(push)state.stack.push({page:state.page,community:state.community,sort:state.sort,topRange:state.topRange,feed:state.feed,more:state.more,feedCached:state.feedCached,feedCursor:state.feedCursor,pinWarning:state.pinWarning,searchModel:state.searchModel,scroll:window.scrollY,post:state.post,query:state.query,threadFocus:state.threadFocus,threadTarget:state.threadTarget,threadModel:state.threadModel,profileUser:state.profileUser,profileTab:state.profileTab,profileModels:state.profileModels,inboxTab:state.inboxTab,inboxModel:state.inboxModel,message:state.message,anchor:scrollAnchor()});state.sequence++;state.page=page;clearTimeout(downloadTimer);downloadTimer=null;refreshDownloads=null;refreshUploadResults=null;refreshUploadStatus=null;
+  function navigation(page,push=true,prepare){if(state.page==='feed'){state.feedScroll=scrollY;state.feedAnchor=scrollAnchor();}activeListCleanup?.();activeListCleanup=null;replyCleanup?.();replyCleanup=null;restoreCleanup?.();restoreCleanup=null;closeDropdown();feedObserver.disconnect();feedBusy=false;feedLoad++;if(push)state.stack.push({page:state.page,community:state.community,sort:state.sort,topRange:state.topRange,feed:state.feed,more:state.more,feedCached:state.feedCached,feedCursor:state.feedCursor,pinWarning:state.pinWarning,searchModel:state.searchModel,scroll:window.scrollY,post:state.post,query:state.query,threadFocus:state.threadFocus,threadTarget:state.threadTarget,threadModel:state.threadModel,profileUser:state.profileUser,profileTab:state.profileTab,profileModels:state.profileModels,inboxTab:state.inboxTab,inboxModel:state.inboxModel,message:state.message,anchor:scrollAnchor()});prepare?.();state.sequence++;state.page=page;clearTimeout(downloadTimer);downloadTimer=null;refreshDownloads=null;refreshUploadResults=null;refreshUploadStatus=null;
     updateHeader();
     document.querySelectorAll('#nav button').forEach(n=>{if(n.dataset.page===page)n.setAttribute('aria-current','page');else n.removeAttribute('aria-current');});window.scrollTo(0,0);}
-  function navigate(page,push=true){navigation(page,push);return ({feed:feedPage,communities:communitiesPage,search:searchPage,compose:composePage,profile:profilePage,settings:settingsPage,downloads:downloadsPage,saved:savedPage,inbox:inboxPage,message:messagePage,thread:()=>threadPage(state.post)}[page]||feedPage)();}
+  function navigate(page,push=true,prepare){navigation(page,push,prepare);return ({feed:feedPage,communities:communitiesPage,search:searchPage,compose:composePage,profile:profilePage,settings:settingsPage,downloads:downloadsPage,saved:savedPage,inbox:inboxPage,message:messagePage,thread:()=>threadPage(state.post)}[page]||feedPage)();}
   function back(){if($('#dropdown').open){closeDropdown();return;}if($('#sheet').open){closeSheet();return;}const previous=state.stack.pop();if(previous){state.community=previous.community||state.community;remember(communityPref(),state.community);if(previous.sort){state.sort=previous.sort;state.topRange=previous.topRange||'day';remember(sitePref('sort'),state.sort);remember(sitePref('topRange'),state.topRange);}state.feed=previous.feed||[];state.more=previous.more||false;state.feedCached=previous.feedCached;state.feedCursor=previous.feedCursor||'';state.pinWarning=previous.pinWarning||'';state.searchModel=previous.searchModel;state.post=previous.post;state.query=previous.query;state.threadFocus=previous.threadFocus;for(const key of ['threadTarget','threadModel','profileUser','profileTab','profileModels','inboxTab','inboxModel','message'])state[key]=previous[key];state.returning=previous.page==='thread';const task=navigate(previous.page,false),seq=state.sequence;Promise.resolve(task).then(()=>{if(seq===state.sequence)restoreScroll(previous,seq);});}
     else if(state.page!=='feed')navigate('feed',false);else if(store.pending().length)sheet('Changes are not saved',el('div',{},text('p','Keep the app open until saving succeeds, or copy the unsaved data before leaving.'),button('Retry saving',retryStorage),button('Copy unsaved data',()=>action(copyRecovery))));else rpc('exit').catch(()=>{});}
   function scrollAnchor(){const nodes=[...main.querySelectorAll('[data-comment-id],[data-post-id]')],node=nodes.find(n=>n.getBoundingClientRect().bottom>54);return node?{kind:node.hasAttribute('data-comment-id')?'data-comment-id':'data-post-id',id:node.getAttribute(node.hasAttribute('data-comment-id')?'data-comment-id':'data-post-id'),top:node.getBoundingClientRect().top}:null;}
@@ -185,19 +189,93 @@
     return box;
   }
   function flair(p){const label=C.cleanFlair(p.post_flair_text);return label?text('span',label,'flair'+(state.settings.plainFlair?'':' art')):null;}
-  function openPost(p,focus='post',target=''){state.post=p;state.threadFocus=focus;state.threadTarget=target;if(String(state.threadModel?.post.id)!==String(p.id))state.threadModel=null;return navigate('thread');}
-  const voteWrites=new Set();
-  const voteKey=(p,isPost,user=state.username,site=state.site)=>JSON.stringify([user.toLowerCase(),site,isPost,String(p.id)]);
-  function updateVoteGroups(key,item,busy){for(const group of document.querySelectorAll('.vote-group'))if(group.dataset.voteKey===key){if(item){Object.assign(group.voteItem,{vote_state:item.vote_state,score:item.score});group.querySelector('.score').textContent=Number(item.score).toLocaleString();group.dataset.vote=String(item.vote_state);}group.querySelectorAll('[data-direction]').forEach(b=>{b.disabled=busy;if(item)b.setAttribute('aria-pressed',String(Number(b.dataset.direction)===item.vote_state));});}}
-  async function vote(p,direction,isPost=true,node){if(!state.username){toast('Sign in to vote.');return;}const owner=accountContext(),key=voteKey(p,isPost,owner.user,owner.site);if(voteWrites.has(key))return;voteWrites.add(key);updateVoteGroups(key,null,true);await action(async()=>{
-    try{const current=p.vote_state??2;await api('/api/v2/action/vote',{id:p.id,type:isPost,direction},'POST',owner.user,owner.site);
-      p.vote_state=current===direction?2:direction;
-      p.score=Number(p.score||0)+(p.vote_state===0?1:p.vote_state===1?-1:0)-(current===0?1:current===1?-1:0);
-      if(owner.current())updateVoteGroups(key,p,true);
-    }finally{voteWrites.delete(key);if(owner.current())updateVoteGroups(key,null,false);}
+  function openPost(p,focus='post',target='',sort){return navigate('thread',true,()=>{
+    state.post=p;state.threadFocus=focus;state.threadTarget=target;
+    if(sort!==undefined||String(state.threadModel?.post.id)!==String(p.id))state.threadModel=null;
+    if(sort!==undefined)state.nextCommentSort=sort;
   });}
-  function voteControls(p,isPost=true){const up=iconButton('up','Upvote',e=>vote(p,0,isPost,e.currentTarget),'vote'),down=iconButton('down','Downvote',e=>vote(p,1,isPost,e.currentTarget),'vote');up.dataset.direction='0';down.dataset.direction='1';
-    const key=voteKey(p,isPost);up.disabled=down.disabled=voteWrites.has(key);up.setAttribute('aria-pressed',String(p.vote_state===0));down.setAttribute('aria-pressed',String(p.vote_state===1));const group=el('div',{class:'vote-group',role:'group','aria-label':'Vote','data-vote':p.vote_state??2,'data-vote-key':key},up,text('span',Number(p.score||0).toLocaleString(),'score'),down);group.voteItem=p;return [group];}
+  const VOTE_DOWN=0,VOTE_UP=1,VOTE_NONE=2,voteScore=[-1,1,0];
+  const voteWrites=new Set(),recentVotes=new Map();let voteRevision=0;
+  const voteKey=(item,isPost,user=state.username)=>JSON.stringify([user.toLowerCase(),isPost,String(item.id)]);
+  function voteState(item){
+    const value=Number(item.vote_state??VOTE_NONE);
+    return value===VOTE_DOWN||value===VOTE_UP?value:VOTE_NONE;
+  }
+  function applyVote(item,next){
+    const previous=voteState(item);
+    if(previous!==next)item.score=Number(item.score||0)+voteScore[next]-voteScore[previous];
+    item.vote_state=next;
+  }
+  function reconcileReadVotes(result,user,revision){
+    if(!recentVotes.size||!result?.data||!result.cached&&revision===voteRevision)return;
+    const update=(items,isPost)=>{if(Array.isArray(items))for(const item of items){
+      if(!item||item.id==null)continue;
+      const vote=recentVotes.get(voteKey(item,isPost(item),user));
+      if(vote&&(result.cached?Number(result.savedAt)<vote.completedAt:vote.revision>revision))applyVote(item,vote.next);
+    }};
+    update(result.data.posts,()=>true);
+    update(result.data.comments,()=>false);
+    update(result.data.content,item=>!item.parent_id&&!item.post_title);
+  }
+  function updateRetainedVotes(item,isPost,user,next){
+    if(user.toLowerCase()!==state.username.toLowerCase())return;
+    const matches=other=>other&&String(other.id)===String(item.id);
+    const update=items=>{for(const other of items||[])if(matches(other))applyVote(other,next);};
+    for(const view of [state,...state.stack]){
+      if(isPost){
+        if(matches(view.post))applyVote(view.post,next);
+        if(matches(view.threadModel?.post))applyVote(view.threadModel.post,next);
+        update(view.feed);update(view.searchModel?.posts);update(view.profileModels?.posts?.items);
+      }else{
+        update(view.threadModel?.comments);update(view.profileModels?.comments?.items);
+      }
+      update(view.profileModels?.overview?.items.filter(other=>isPost===(!other.parent_id&&!other.post_title)));
+      update(view.savedModel?.items.filter(other=>isPost===!other.parent_id));
+    }
+    if(isPost)for(const bucket of pinFeeds.values())for(const entry of bucket.values())update(entry.posts);
+  }
+  function updateVoteGroups(key,next,busy){
+    for(const group of document.querySelectorAll('.vote-group'))if(group.dataset.voteKey===key){
+      if(next!==null){
+        applyVote(group.voteItem,next);group.querySelector('.score').textContent=Number(group.voteItem.score||0).toLocaleString();group.dataset.vote=String(next);
+      }
+      group.querySelectorAll('[data-direction]').forEach(b=>{b.disabled=busy;if(next!==null)b.setAttribute('aria-pressed',String(Number(b.dataset.direction)===next));});
+    }
+  }
+  function persistBookmarkedVote(item,user,next,confirmedAt){
+    if(!bookmarkIDs(user).has(String(item.id)))return;
+    const key=ownKey('bookmarks',user),posts=readLocal(key,[]);
+    for(const post of posts)if(String(post.id)===String(item.id)){
+      applyVote(post,next);post.readerSavedAt=confirmedAt;
+    }
+    remember(key,posts);
+  }
+  async function vote(item,direction,isPost){
+    if(!state.username){toast('Sign in to vote.');return;}
+    const owner=accountContext(),key=voteKey(item,isPost,owner.user);
+    if(voteWrites.has(key))return;
+    voteWrites.add(key);updateVoteGroups(key,null,true);
+    const next=voteState(item)===direction?VOTE_NONE:direction;let confirmed=null;
+    try{
+      await api('/api/v2/action/vote',{id:item.id,type:isPost,direction},'POST',owner.user,owner.site);
+      const completedAt=Date.now();
+      recentVotes.delete(key);recentVotes.set(key,{next,revision:++voteRevision,completedAt});
+      if(recentVotes.size>512)recentVotes.delete(recentVotes.keys().next().value);
+      confirmed=next;applyVote(item,next);updateRetainedVotes(item,isPost,owner.user,next);
+      if(isPost)persistBookmarkedVote(item,owner.user,next,completedAt);
+    }catch(error){if(owner.current())toast(error.message);}
+    finally{voteWrites.delete(key);updateVoteGroups(key,confirmed,false);}
+  }
+  function voteControls(item,isPost=true){
+    const up=iconButton('up','Upvote',()=>vote(item,VOTE_UP,isPost),'vote'),
+      down=iconButton('down','Downvote',()=>vote(item,VOTE_DOWN,isPost),'vote');
+    const key=voteKey(item,isPost),selected=voteState(item);
+    for(const [node,direction]of [[up,VOTE_UP],[down,VOTE_DOWN]]){
+      node.dataset.direction=String(direction);node.disabled=voteWrites.has(key);node.setAttribute('aria-pressed',String(selected===direction));
+    }
+    const group=el('div',{class:'vote-group',role:'group','aria-label':'Vote','data-vote':selected,'data-vote-key':key},up,text('span',Number(item.score||0).toLocaleString(),'score'),down);
+    group.voteItem=item;return [group];
+  }
   const nsfwRevealed=new Set(),nsfwKey=p=>JSON.stringify([p.site||state.site,String(p.id||p.uuid)]);
   const nsfwConcealed=p=>C.isNSFW(p)&&state.settings.nsfwMode!=='show'&&!nsfwRevealed.has(nsfwKey(p));
   function nsfwCover(p,reveal,compact=false){
@@ -346,11 +424,17 @@
     const row=(name,label,handler)=>{const b=button('',()=>{closeDropdown();handler();},'menu-action');b.append(icon(name),text('span',label));return b;};
     box.append(row('share','Share post',()=>action(()=>rpc('share',{url:C.postURL(p)}))),row('link','Open on website',()=>action(()=>rpc('website',{url:C.postURL(p)}))));
     if(m.kind!=='link')box.append(row('download','Save '+m.kind,()=>saveMedia(m.url,p.title)));
-    if(C.owned(p,state.username))box.append(row('bookmark','Edit flair',()=>{const owner=accountContext(),page=state.sequence;flairPicker(p.community,p,async(selected,token)=>{
+    if(C.owned(p,state.username))box.append(row('bookmark','Edit flair',()=>{const owner=accountContext(),page=state.sequence,card=anchor.closest('.post');flairPicker(p.community,p,async(selected,token)=>{
       if(!owner.current())throw new Error('Your account changed. Reopen this post.');
       await api(selected?'/api/v2/post/set_flair':'/api/v2/post/delete_flair',selected?{id:p.id,flair_text:selected.text,flair_class:selected.class}:{id:p.id},'POST',owner.user,owner.site);
       p.post_flair_text=selected?.text||'';p.post_flair_class=selected?.class||'';
-      if(owner.current()&&ownsSheet(token)){closeSheet();if(page===state.sequence){const position={scroll:scrollY,anchor:scrollAnchor()};if(state.page==='thread'){state.returning=true;await threadPage(p);}else feedPage();if(page===state.sequence)restoreScroll(position,page);}}
+      if(owner.current()&&ownsSheet(token)){
+        closeSheet();
+        if(page===state.sequence&&card?.isConnected){
+          const old=card.querySelector('.post-copy > .flair'),label=flair(p);
+          if(old&&label)old.replaceWith(label);else if(old)old.remove();else if(label)card.querySelector('.post-copy > .meta')?.before(label);
+        }
+      }
     });}));
     addSafetyActions(box,p,true,p);openDropdown('Post actions',box,anchor,box.children.length);
   }
@@ -504,13 +588,13 @@
     if(item.is_stickied===true)identity.append(el('span',{class:'post-pin',role:'img','aria-label':'Pinned',title:'Pinned'},icon('pin')));
     return identity;
   }
-  function openProfile(user){if(!/^[A-Za-z0-9_-]{1,64}$/.test(user||''))return;if($('#sheet').open)closeSheet();state.profileUser=user;state.profileTab='overview';state.profileModels={};return navigate('profile');}
+  function openProfile(user){if(!/^[A-Za-z0-9_-]{1,64}$/.test(user||''))return;if($('#sheet').open)closeSheet();return navigate('profile',true,()=>{state.profileUser=user;state.profileTab='overview';state.profileModels={};});}
   function isBlocked(user){return (Array.isArray(state.blocked)?state.blocked:[]).some(name=>String(name).toLowerCase()===String(user).toLowerCase());}
   async function followLink(url){const target=C.readerLink(url);if(!target)return rpc('external',{url});
     if(target.site!==state.site)await switchSite(target.site,target.community||undefined);
     if(target.kind==='community'){if(state.community!==target.community)return changeCommunity(target.community);return navigate('feed');}
     if(target.kind==='profile')return openProfile(target.user);
-    state.nextCommentSort=target.sort;state.threadModel=null;return openPost({id:target.id,uuid:target.uuid,title:'Discussion',site:target.site},target.commentId?'comments':'post',target.commentId);
+    return openPost({id:target.id,uuid:target.uuid,title:'Discussion',site:target.site},target.commentId?'comments':'post',target.commentId,target.sort);
   }
   async function takeReaderLink(){try{const r=await rpc('takeLink');if(C.readerLink(r.url))await followLink(r.url);else if(C.safeURL(r.url))await rpc('website',{url:r.url});}catch(error){toast(error.message);}}
   window.ReaderOpenLink=url=>action(()=>followLink(url));
@@ -737,14 +821,23 @@
     return el('div',{class:'toolbar feed-toolbar'},sort,range,el('span',{class:'action-spacer'}),layout,iconButton('refresh','Refresh feed',()=>loadFeed(false,null,true)));
   }
   const pinFeeds=new Map();
-  async function feedPins(owner,community,sort,result,force,current,append){
+  function readFeedPins(owner,community,sort,force,append){
     const view=owner.site===C.SCORED?C.scoredFeedView(community):'',key=JSON.stringify([owner.site,owner.user.toLowerCase(),view?'@scored':community.toLowerCase()]),source=view||community.toLowerCase();
-    let bucket=pinFeeds.get(key)||new Map(),entry=bucket.get(source),hot=result,warning='';
-    const age=entry?Date.now()-entry.savedAt:Infinity,primaryHot=sort==='hot'&&!append;
+    const bucket=pinFeeds.get(key)||new Map(),entry=bucket.get(source),primaryHot=sort==='hot'&&!append;
+    const needed=primaryHot||force||!entry||Date.now()-entry.savedAt>60000;
+    let response=null;
+    if(needed&&!primaryHot){
+      const request=C.feedRequest(owner.site,community,'hot');
+      response=api(request.path,request.params,'GET',owner.user,owner.site).catch(()=>null);
+    }
+    return {key,source,bucket,needed,response};
+  }
+  async function feedPins(read,result,force,current){
+    let {key,source,bucket,needed,response}=read,entry=bucket.get(source),warning='';
     try{
-      if(!primaryHot&&(force||age>60000)){const request=C.feedRequest(owner.site,community,'hot');hot=await api(request.path,request.params,'GET',owner.user,owner.site);if(!current())return null;}
-      if(primaryHot||force||age>60000){
-        if(!Array.isArray(hot.data.posts))throw new Error('Pinned posts unavailable.');
+      if(needed){
+        const hot=response?await response:result;if(!current())return null;
+        if(!Array.isArray(hot?.data?.posts))throw new Error('Pinned posts unavailable.');
         if(force)bucket=new Map();
         entry={posts:hot.data.posts.filter(p=>p.is_stickied===true),savedAt:hot.cached?Number(hot.savedAt)||0:Date.now()};bucket.set(source,entry);
         if(hot.cached)warning='Showing saved pinned posts.';
@@ -760,26 +853,33 @@
     return {posts:C.mergePosts([],pins).posts,warning};
   }
   function pinNotice(){return state.pinWarning?el('div',{class:'pin-notice'},text('span',state.pinWarning),button('Retry',()=>loadFeed(false,null,true),'secondary')):null;}
-  function feedPage(){replace(main,feedToolbar(),pinNotice(),...(state.feed.length?state.feed.map(p=>postCard(p)):[text('div','Loading posts…','spinner')]));if(state.feed.length){if(state.feedCached)main.insertBefore(cachedNotice(state.feedCached),main.children[1]);addMore();}else loadFeed(false);}
+  function feedCacheNotice(){
+    if(!state.feedCached)return null;
+    const notice=cachedNotice(state.feedCached);notice.classList.add('feed-cache-notice');return notice;
+  }
+  function feedPage(){replace(main,feedToolbar(),pinNotice(),feedCacheNotice(),...(state.feed.length?state.feed.map(p=>postCard(p)):[text('div','Loading posts…','spinner')]));if(state.feed.length)addMore();else loadFeed(false);}
   const feedObserver=new IntersectionObserver(entries=>{for(const entry of entries)if(entry.isIntersecting&&state.page==='feed'&&state.more&&!feedBusy){feedObserver.unobserve(entry.target);loadFeed(true,entry.target);}},{rootMargin:'0px 0px 500px 0px'});
   function addMore(){feedObserver.disconnect();main.querySelector('.feed-tail')?.remove();if(state.more){const tail=text('div','Loading more posts…','feed-tail');tail.setAttribute('role','status');main.append(tail);feedObserver.observe(tail);}else if(state.feed.length)main.append(text('p',state.settings.nsfwMode==='hide'&&state.feed.some(C.isNSFW)&&state.feed.every(p=>C.isNSFW(p)||isBlocked(p.author))?'NSFW posts are hidden. No posts to show.':'You’re caught up.','feed-tail'));}
   async function loadFeed(append,node,forcePins=false){if(append&&feedBusy)return;const seq=state.sequence,load=++feedLoad,owner=accountContext(),community=state.community,sort=state.sort,current=()=>seq===state.sequence&&state.page==='feed'&&load===feedLoad&&owner.current();feedBusy=true;if(node)node.disabled=true;try{
       const request=C.feedRequest(owner.site,community,sort,state.topRange||'day',append?(state.feedCursor||state.feed.at(-1)?.uuid||''):'');
-      const result=await api(request.path,request.params,'GET',owner.user,owner.site);if(!current())return;
-      const pins=await feedPins(owner,community,sort,result,forcePins,current,append);if(!current()||!pins)return;
+      const primary=api(request.path,request.params,'GET',owner.user,owner.site),pinRead=readFeedPins(owner,community,sort,forcePins,append);
+      const result=await primary;if(!current())return;
+      const pins=await feedPins(pinRead,result,forcePins,current);if(!current()||!pins)return;
       const incoming=result.data.posts||[];state.feedCursor=incoming.at(-1)?.uuid||state.feedCursor||'';state.pinWarning=pins.warning;
       const flags=new Map(incoming.map(p=>[String(p.id),p.is_stickied]));for(const p of state.feed)if(typeof flags.get(String(p.id))==='boolean'&&p.is_stickied!==flags.get(String(p.id))){p.is_stickied=flags.get(String(p.id));main.querySelector('[data-post-id="'+p.id+'"] .author-identity')?.replaceWith(authorIdentity(p));}
       const merged=C.mergePosts(append?state.feed:[],incoming);state.feed=C.mergePinned(pins.posts,merged.posts);
-      state.more=!!result.data.has_more_entries&&merged.added.length>0;state.feedCached=result.cached?result:append?state.feedCached:null;
-      if(append){main.querySelector('.feed-tail')?.remove();main.querySelector('.pin-notice')?.remove();const notice=pinNotice();if(notice)main.insertBefore(notice,main.children[1]||null);if(result.cached)main.insertBefore(cachedNotice(result),main.children[1]||null);const cards=new Map([...main.querySelectorAll('[data-post-id]')].map(n=>[n.dataset.postId,n])),header=[...main.children].filter(n=>!n.matches('.post,.blocked-post,.feed-tail'));reconcile(main,[...header,...state.feed.map(p=>cards.get(String(p.id))||postCard(p))]);}
-      else{replace(main,feedToolbar(),pinNotice(),cachedNotice(result),...state.feed.map(p=>postCard(p)));if(!state.feed.length){main.append(text('p',state.site===C.SCORED&&C.scoredFeedView(state.community)==='home'?'No posts in your Home feed.':'No posts found.','empty'));if(state.site===C.SCORED&&C.scoredFeedView(state.community)==='home')main.append(button('Browse communities',()=>navigate('communities'),'browse-communities'));}window.scrollTo(0,0);}
+      state.more=!!result.data.has_more_entries&&merged.added.length>0;
+      if(!append)state.feedCached=null;
+      if(result.cached&&(!state.feedCached||Number(result.savedAt)<Number(state.feedCached.savedAt)))state.feedCached=result;
+      if(append){main.querySelectorAll(':scope > .feed-tail, :scope > .pin-notice, :scope > .feed-cache-notice').forEach(node=>node.remove());const cards=new Map([...main.querySelectorAll(':scope > [data-post-id]')].map(n=>[n.dataset.postId,n]));reconcile(main,[main.firstElementChild,pinNotice(),feedCacheNotice(),...state.feed.map(p=>cards.get(String(p.id))||postCard(p))].filter(Boolean));}
+      else{replace(main,feedToolbar(),pinNotice(),feedCacheNotice(),...state.feed.map(p=>postCard(p)));if(!state.feed.length){main.append(text('p',state.site===C.SCORED&&C.scoredFeedView(state.community)==='home'?'No posts in your Home feed.':'No posts found.','empty'));if(state.site===C.SCORED&&C.scoredFeedView(state.community)==='home')main.append(button('Browse communities',()=>navigate('communities'),'browse-communities'));}window.scrollTo(0,0);}
       addMore();
       if(state.settings.preload&&!state.metered)state.feed.filter(p=>!C.isNSFW(p)||state.settings.nsfwMode==='show'||state.settings.nsfwMode==='blur'&&!nsfwConcealed(p)).slice(0,6).forEach(p=>{const m=C.media(p);if(m.kind==='image'){const image=new Image();image.referrerPolicy='no-referrer';image.src=m.url;}});
     }catch(e){if(seq===state.sequence&&load===feedLoad){if(append&&state.feed.length){const tail=node?.isConnected?node:el('div',{class:'feed-tail'});replace(tail,text('p',e.message),button('Retry loading posts',()=>loadFeed(true,tail)));if(!tail.isConnected)main.append(tail);}else failure(e,()=>loadFeed(false));}}finally{if(load===feedLoad)feedBusy=false;if(node?.isConnected)node.disabled=false;}}
   function scrollToComments(){const area=$('#comments');if(!area)return;area.scrollIntoView({block:'start'});area.focus({preventScroll:true});}
   async function threadPage(post){
     replyCleanup?.();replyCleanup=null;
-    const seq=state.sequence,load=++threadLoad,returning=!!state.returning,sort=state.nextCommentSort||state.commentSort||'top';state.nextCommentSort='';state.returning=false;loading('Loading discussion…');
+    const seq=state.sequence,load=++threadLoad,returning=!!state.returning,sort=state.nextCommentSort||(returning&&state.threadModel?.sort)||state.commentSort||'top';state.nextCommentSort='';state.returning=false;loading('Loading discussion…');
     try{const result=await api('/api/v2/post/post.json',{id:post.id||post.uuid,comments:true,commentSort:sort});if(seq!==state.sequence||load!==threadLoad)return;
       const p=result.data.posts?.[0]||post,previous=state.threadModel;p.site=state.site;
       const model={post:p,sort,comments:result.data.comments||[],result,seq,load,collapsed:previous&&String(previous.post.id)===String(p.id)?previous.collapsed:new Set()};
@@ -907,7 +1007,7 @@
   }
   function requireLogin(){empty('Sign in to continue','Use your normal Scored account. Your password stays in the website sign-in form.',button('Sign in',()=>action(()=>rpc('login')),'primary'));}
   let uploadSyncBusy=false,uploadSyncAgain=false,refreshUploadResults=null,refreshUploadStatus=null,uploadSyncError='',uploadSyncRetryAfter=0;
-  function uploadID(){const bytes=new Uint8Array(16);crypto.getRandomValues(bytes);return 'upload-'+Date.now()+'-'+[...bytes].map(v=>v.toString(16).padStart(2,'0')).join('');}
+  function operationID(kind){const bytes=new Uint8Array(16);crypto.getRandomValues(bytes);return kind+'-'+Date.now()+'-'+[...bytes].map(v=>v.toString(16).padStart(2,'0')).join('');}
   function retainUpload(owner,operation,result){
     const url=C.safeURL(result.url);if(!url)throw new Error('Upload finished without a usable link.');
     const key=ownKey('uploadResults',owner.user),ledgerKey=ownKey('uploadReceipts',owner.user),ledger=Object.assign(Object.create(null),readLocal(ledgerKey,{}));
@@ -936,59 +1036,84 @@
     if(draft.community===undefined)draft.community='thedonald';draft.site=state.site;
     const box=el('section',{class:'section'},text('h1','Create a post'));
     if(journal){box.append(recovery(journal));replace(main,box);return;}
-    function save(){return remember(key,draft);}
+    function save(value=draft){delete value.publishId;return remember(key,value);}
     const composer=accountContext(),uploadsKey=ownKey('uploadResults',composer.user),uploads=el('div',{class:'notice upload-results'});
-    function showUploads(){const records=Object.entries(readLocal(uploadsKey,{}));replace(uploads);uploads.hidden=!records.length&&!uploadSyncError;if(uploadSyncError)uploads.append(text('p',uploadSyncError,'muted'),button('Retry upload recovery',()=>reconcileUploads(true)));if(records.length)uploads.append(text('strong','Uploaded media ready to use'));for(const[operation,item]of records)uploads.append(el('div',{},text('p',item.name,'muted'),el('div',{class:'dialog-actions'},button('Use link',()=>{if(!composer.current())return;const latest=readLocal(key,draft);latest.type='media';latest.link=item.url;if(remember(key,latest))consumeUpload(uploadsKey,operation);composePage();}),button('Copy link',()=>action(async()=>{await rpc('copyText',{text:item.url});toast('Upload link copied.');})))));}
+    function showUploads(){const records=Object.entries(readLocal(uploadsKey,{}));replace(uploads);uploads.hidden=!records.length&&!uploadSyncError;if(uploadSyncError)uploads.append(text('p',uploadSyncError,'muted'),button('Retry upload recovery',()=>reconcileUploads(true)));if(records.length)uploads.append(text('strong','Uploaded media ready to use'));for(const[operation,item]of records)uploads.append(el('div',{},text('p',item.name,'muted'),el('div',{class:'dialog-actions'},button('Use link',()=>{if(!composer.current())return;const latest=readLocal(key,draft);latest.type='media';latest.link=item.url;if(save(latest))consumeUpload(uploadsKey,operation);composePage();}),button('Copy link',()=>action(async()=>{await rpc('copyText',{text:item.url});toast('Upload link copied.');})))));}
     if(state.site===C.SCORED||draft.community.toLowerCase()!=='thedonald')box.append(el('div',{class:'field'},text('label','Community'),button(draft.community?'c/'+draft.community:'Choose community',()=>communityPicker(draft.community,name=>{draft.community=name;draft.flair=null;save();closeSheet();composePage();}),'flair-select community-select')));
     const tabs=el('div',{class:'tabs',role:'tablist','aria-label':'Post type'},...['text','media','link'].map(type=>el('button',{role:'tab','aria-selected':String(type===draft.type),onclick:()=>{draft.type=type;save();composePage();}},type[0].toUpperCase()+type.slice(1))));box.append(tabs);
     const title=el('textarea',{class:'composer-title',maxlength:300,id:'post-title',placeholder:'Give your post a title',rows:2});title.value=draft.title;
     const count=text('p',`${draft.title.length}/300 · Titles cannot be edited later.`,'muted');title.oninput=()=>{draft.title=title.value;count.textContent=`${title.value.length}/300 · Titles cannot be edited later.`;save();};box.append(el('div',{class:'field'},el('label',{for:'post-title'},'Title'),title,count));
     if(draft.type==='text'){const input=el('textarea',{id:'post-content',placeholder:'Write your post…'});input.value=draft.content;input.oninput=()=>{draft.content=input.value;save();};box.append(el('div',{class:'field'},el('label',{for:'post-content'},'Text'),input));}
     else {const link=el('input',{id:'post-link',type:'url',placeholder:'https://…'});link.value=draft.link;link.oninput=()=>{draft.link=link.value;save();};box.append(el('div',{class:'field'},el('label',{for:'post-link'},draft.type==='media'?'Media URL':'Link'),link));
-      if(draft.type==='media')box.append(button('Choose image or video',e=>action(async()=>{const owner=accountContext(),page=state.sequence,revision=store.revision(key),operation=uploadID(),result=await rpc('upload',{expectedUser:owner.user,site:owner.site,operationId:operation}),receipt=result.operationId||operation,kept=retainUpload(owner,receipt,result),url=kept.url;reconcileUploads();if(!owner.current()||store.revision(key)!==revision||page!==state.sequence){toast('Upload finished. Its link is available in the original account’s New post.');if(owner.current()&&state.page==='compose')refreshUploadResults?.();return;}draft.link=url;if(save())consumeUpload(uploadsKey,receipt);if(page===state.sequence&&state.page==='compose')composePage();},e.currentTarget),'secondary'),text('p','Images upload to Scored; MP4 videos upload to Videy. You will confirm before uploading.','muted'));
+      if(draft.type==='media')box.append(button('Choose image or video',e=>action(async()=>{const owner=accountContext(),page=state.sequence,revision=store.revision(key),operation=operationID('upload'),result=await rpc('upload',{expectedUser:owner.user,site:owner.site,operationId:operation}),receipt=result.operationId||operation,kept=retainUpload(owner,receipt,result),url=kept.url;reconcileUploads();if(!owner.current()||store.revision(key)!==revision||page!==state.sequence){toast('Upload finished. Its link is available in the original account’s New post.');if(owner.current()&&state.page==='compose')refreshUploadResults?.();return;}draft.link=url;if(save())consumeUpload(uploadsKey,receipt);if(page===state.sequence&&state.page==='compose')composePage();},e.currentTarget),'secondary'),text('p','Images upload to Scored; MP4 videos upload to Videy. You will confirm before uploading.','muted'));
     }
     refreshUploadResults=()=>{if(composer.current()&&uploads.isConnected)showUploads();};showUploads();box.append(uploads);
     const flairButton=button('',()=>flairPicker(draft.community,draft.flair,selected=>{draft.flair=selected;save();closeSheet();composePage();}),'flair-select');flairButton.disabled=!draft.community;flairButton.append(text('span',draft.flair?C.cleanFlair(draft.flair.text):'Choose flair'),icon('chevron'));box.append(el('div',{class:'field'},text('label','Post flair'),flairButton));
     const draftStatus=text('p','Draft saved · Review before publishing','muted');draftStatus.dataset.draftKey=key;
     box.append(draftStatus,button('Preview post',()=>{
       try{C.validateDraft(draft);}catch(e){toast(e.message);return;}
+      const previewRevision=store.revision(key);
       const preview={...draft,id:'preview',author:state.username,created:Date.now(),post_flair_text:draft.flair?.text,post_flair_class:draft.flair?.class,raw_content:draft.type==='text'?draft.content:'',is_image:draft.type==='media'&&!/\.mp4/i.test(draft.link)};
       const content=el('div',{},text('p','c/'+draft.community,'muted'),text('h2',draft.title),flair(preview),text('div',draft.type==='text'?(draft.content||''):draft.link,'content'));
       const media=C.media(preview);if(draft.type==='media'&&media.kind!=='link')content.append(mediaView(media,draft.title));
-      content.append(el('div',{class:'dialog-actions'},button('Publish post',e=>action(async()=>{e.currentTarget.disabled=true;await publishDraft(draft);},e.currentTarget),'primary')));sheet('Preview',content);
+      content.append(el('div',{class:'dialog-actions'},button('Publish post',e=>action(async()=>{
+        if(!composer.current()||store.revision(key)!==previewRevision){closeSheet();throw new Error('Your account or draft changed. Review the current draft before publishing.');}
+        await publishDraft(draft);
+      },e.currentTarget),'primary')));sheet('Preview',content);
     },'primary'));replace(main,box);storageStatus();}
-  async function locateCreated(created,owner=accountContext()){if(created.posts?.length)return {...created.posts[0],site:owner.site};
-    const raw=created.link||'',url=C.safeURL(raw.startsWith('/')?owner.site+raw:raw),match=url&&new URL(url).pathname.match(/\/p\/([^/]+)/);
-    if(!match)throw new Error('Post was created, but its link could not be read. Check your profile; do not publish again.');
-    const id=C.siteID(decodeURIComponent(match[1]));if(!id)throw new Error('Post was created, but its ID could not be read. Check your profile before retrying.');
-    const result=await api('/api/v2/post/post.json',{id},'GET',owner.user,owner.site);if(!result.data.posts?.[0])throw new Error('Post was created. Open your profile to find it.');return {...result.data.posts[0],site:owner.site};}
+  async function locateCreated(created,owner,previousPost){
+    const raw=typeof created?.link==='string'?created.link:'';
+    const link=C.readerLink(raw.startsWith('/')?owner.site+raw:raw);
+    const expected=link?.kind==='post'?link.id:'';
+    const pending='Could not confirm the created post ID. Check your profile before retrying.';
+    function postID(post){
+      const id=post?.id;
+      return (typeof id==='number'||typeof id==='string')&&/^[1-9]\d*$/.test(id)&&Number.isSafeInteger(Number(id))?String(id):'';
+    }
+    for(const post of [created?.posts?.[0],previousPost]){
+      const id=postID(post);
+      if(!id)continue;
+      if(expected&&id!==expected)throw new Error(pending);
+      return {...post,site:owner.site};
+    }
+    if(!expected)throw new Error(pending);
+    const result=await api('/api/v2/post/post.json',{id:expected},'GET',owner.user,owner.site);
+    const post=result.data.posts?.[0];
+    if(postID(post)!==expected)throw new Error(pending);
+    return {...post,site:owner.site};
+  }
+  function finishPublishedDraft(journalKey,draftKey,publishId){
+    if(publishId&&readLocal(draftKey,null)?.publishId===publishId)durable(draftKey,null);
+    durable(journalKey,null);
+  }
   async function publishDraft(draft){
-    const owner=accountContext(),key=ownKey('publish',owner.user),draftKey=ownKey('draft',owner.user),revision=store.revision(draftKey),page=state.sequence,token=sheetGeneration;
+    const owner=accountContext(),key=ownKey('publish',owner.user),draftKey=ownKey('draft',owner.user),page=state.sequence,token=sheetGeneration;
     if(publishing.has(key)){toast('This post is still being published.');return;}const existing=readLocal(key,null);let createSent=false;publishing.add(key);
     try{
       if(!owner.user)throw new Error('Sign in before posting.');
-      const snapshot=JSON.parse(JSON.stringify(draft));
-      const result=await C.publish(snapshot,{remember:value=>durable(key,value),create:async params=>{createSent=true;return (await api('/api/v2/action/create_post',params,'POST',owner.user,owner.site)).data;},locate:created=>locateCreated(created,owner),
+      if(existing)throw new Error('Resolve the previous publishing attempt before posting again.');
+      const snapshot={...draft,publishId:operationID('post')};
+      durable(draftKey,snapshot);
+      const result=await C.publish(snapshot,{remember:value=>{if(value===null)finishPublishedDraft(key,draftKey,snapshot.publishId);else durable(key,value);},create:async params=>{createSent=true;return (await api('/api/v2/action/create_post',params,'POST',owner.user,owner.site)).data;},locate:created=>locateCreated(created,owner),
         apply:(id,f)=>{if(!owner.current())throw new Error('Sign back into the original account to finish applying flair.');return api('/api/v2/post/set_flair',{id,flair_text:f.text,flair_class:f.class},'POST',owner.user,owner.site);}},existing);
-      clearRevision(draftKey,revision);
       if(owner.current()){toast(result.pendingFlair?'Post published; flair is pending. Finish it from New post.':'Post published.');if(ownsSheet(token)&&page===state.sequence){closeSheet();if(result.pendingFlair)composePage();else openPost(result.post);}}
     }catch(e){if(!createSent&&!existing)remember(key,null);if(owner.current()){toast(e.message);if(ownsSheet(token)&&page===state.sequence){closeSheet();composePage();}}}
     finally{publishing.delete(key);if(owner.current()&&state.page==='compose'&&page===state.sequence&&!$('#sheet').open)composePage();}
   }
   function recovery(j){
-    const owner=accountContext(),key=ownKey('publish',owner.user),draftKey=ownKey('draft',owner.user),revision=store.revision(draftKey),page=state.sequence,targetSite=C.siteOrigin(j.site)||state.site;
+    const owner=accountContext(),key=ownKey('publish',owner.user),draftKey=ownKey('draft',owner.user),page=state.sequence,targetSite=C.siteOrigin(j.site)||state.site;
     const box=el('div',{class:'notice'},text('h2',publishing.has(key)?'Publishing…':j.stage==='flair'?'Post published; flair pending':'Check the previous posting attempt'),text('p',j.title),text('p','Your draft is preserved. Check your profile before creating another copy.'));
     box.append(button('Check my posts',()=>action(async()=>{if(!owner.current())throw new Error('Your account changed. Reopen this pending post.');if(targetSite!==state.site)await switchSite(targetSite);if(state.username.toLowerCase()!==owner.user.toLowerCase())throw new Error('Sign in to the original account to check this post.');state.profileUser=owner.user;state.profileTab='posts';state.profileModels={};return navigate('profile');}),'secondary'));if(publishing.has(key)){box.append(text('p','The original request is still running.'));return box;}
     if(j.post||j.created)box.append(button('Finish applying flair',e=>action(async()=>{
       if(!owner.current()||publishing.has(key))throw new Error('Reopen this pending post under its original account.');publishing.add(key);
-      try{const post=j.post||await locateCreated(j.created,{...owner,site:targetSite});j.post=post;j.stage='flair';durable(key,j);if(!owner.current())throw new Error('Sign back into the original account to finish.');
+      try{const post=await locateCreated(j.created,{...owner,site:targetSite},j.post);j.post=post;j.stage='flair';durable(key,j);if(!owner.current())throw new Error('Sign back into the original account to finish.');
         if(j.flair)await api('/api/v2/post/set_flair',{id:post.id,flair_text:j.flair.text,flair_class:j.flair.class},'POST',owner.user,targetSite);
-        durable(key,null);clearRevision(draftKey,revision);if(owner.current()){toast('Post is ready.');if(page===state.sequence)openPost(post);}
+        finishPublishedDraft(key,draftKey,j.publishId);if(owner.current()){toast('Post is ready.');if(page===state.sequence)openPost(post);}
       }finally{publishing.delete(key);}
     },e.currentTarget),'primary'));
     box.append(button('Resolve this attempt',()=>sheet('Resolve publishing attempt',el('div',{},text('p','Check your profile first. If the post exists, use Edit flair on that post.'),
-      button('Post exists — clear this draft',()=>{if(!owner.current()||publishing.has(key))return;durable(key,null);clearRevision(draftKey,revision);closeSheet();composePage();}),
-      button('Confirmed no post — keep draft',()=>{if(!owner.current()||publishing.has(key))return;durable(key,null);closeSheet();composePage();})))));return box;
+      button('Post exists — finish recovery',e=>action(()=>{if(!owner.current()||publishing.has(key))return;finishPublishedDraft(key,draftKey,j.publishId);closeSheet();composePage();},e.currentTarget)),
+      button('Confirmed no post — keep draft',e=>action(()=>{if(!owner.current()||publishing.has(key))return;durable(key,null);closeSheet();composePage();},e.currentTarget))))));return box;
   }
   function pagedPosts(container,path,params,model,valid){
     let busy=false;const observer=new IntersectionObserver(entries=>{if(entries.some(e=>e.isIntersecting))load();},{rootMargin:'0px 0px 400px 0px'});
@@ -1005,29 +1130,46 @@
   }
   const syncingSaves=new Set();let saveOperation=0;
   async function toggleSaved(post,user,node){
-    const key=ownKey('bookmarks',user),list=readLocal(key,[]),saved=node.getAttribute('aria-pressed')==='true',next=saved?list.filter(p=>String(p.id)!==String(post.id)):[post,...list];
+    const key=ownKey('bookmarks',user),list=readLocal(key,[]),saved=node.getAttribute('aria-pressed')==='true',next=saved?list.filter(p=>String(p.id)!==String(post.id)):[{...post,readerSavedAt:Date.now()},...list];
     remember(key,next);node.setAttribute('aria-pressed',String(!saved));node.setAttribute('aria-label',saved?'Save post':'Unsave post');
-    if(user&&user.toLowerCase()===state.username.toLowerCase())queueWebsiteSave(post,!saved,user);
+    if(user&&user.toLowerCase()===state.username.toLowerCase())queueWebsiteSaves([post],!saved,user);
     if(state.page==='saved')savedPage();
     if(user&&user.toLowerCase()===state.username.toLowerCase()){await syncWebsiteSaves();if(state.page==='saved'&&state.savedTab==='website'){state.savedModel=null;savedPage();}}
   }
-  function queueWebsiteSave(post,saved,user=state.username){const key=ownKey('saveQueue',user),queue=readLocal(key,{});queue[String(post.id)]={id:post.id,saved,category:readLocal(ownKey('saveFolder',user),'Patriot Reader'),operation:Date.now()+':'+(++saveOperation)};remember(key,queue);}
+  function queueWebsiteSaves(posts,saved,user){
+    const key=ownKey('saveQueue',user),queue=readLocal(key,{}),category=readLocal(ownKey('saveFolder',user),'Patriot Reader');
+    for(const post of posts){
+      const id=String(post.id);
+      // Keep an older ID-only entry in place when updating that same folder.
+      const entry=queue[id]?.category===category?id:JSON.stringify([id,category]);
+      queue[entry]={id:post.id,saved,category,operation:Date.now()+':'+(++saveOperation)};
+    }
+    remember(key,queue);
+  }
   async function syncWebsiteSaves(quiet=false){
-    const owner=accountContext(),key=ownKey('saveQueue',owner.user);if(!owner.user||syncingSaves.has(key)||!Object.keys(readLocal(key,{})).length)return;syncingSaves.add(key);
-    try{while(owner.current()&&Object.keys(readLocal(key,{})).length){const item=Object.values(readLocal(key,{}))[0];
+    const owner=accountContext(),key=ownKey('saveQueue',owner.user);if(!owner.user||syncingSaves.has(key))return;
+    let next=Object.entries(readLocal(key,{}))[0];if(!next)return;syncingSaves.add(key);
+    try{while(next&&owner.current()){
+        const [entry,item]=next;
         await api(item.saved?'/api/v2/action/save':'/api/v2/action/unsave',{id:item.id,type:true,category:item.category},'POST',owner.user,owner.site);
-        const queue=readLocal(key,{});if(queue[String(item.id)]?.operation===item.operation){delete queue[String(item.id)];remember(key,queue);}
+        const queue=readLocal(key,{});if(queue[entry]?.operation===item.operation){delete queue[entry];remember(key,queue);}
+        next=Object.entries(queue)[0];
       }if(owner.current()&&!quiet)toast('Saved posts synced with the website.');
     }catch(error){if(owner.current()&&!quiet)toast('Saved on this device. Website sync is pending: '+error.message);}
     finally{syncingSaves.delete(key);}
   }
   function openSaved(){state.savedTab=state.username?'website':'device';return navigate('saved');}
+  function deviceSavedCard(post,user=state.username){
+    const vote=recentVotes.get(voteKey(post,true));
+    if(vote&&vote.completedAt>Number(post.readerSavedAt||0))applyVote(post,vote.next);
+    return postCard(post,false,user);
+  }
   async function savedPage(){activeListCleanup?.();activeListCleanup=null;
     const generation=++savedGeneration,user=state.username,seq=state.sequence,list=readLocal(ownKey('bookmarks'),[]),header=el('section',{class:'section'},text('h1','Saved posts'));
     state.savedTab=state.savedTab||(user?'website':'device');
     if(user){const tabs=el('div',{class:'tabs',role:'tablist','aria-label':'Saved posts location'});for(const [value,label]of [['website','Website'],['device','On device']])tabs.append(el('button',{role:'tab','aria-selected':String(state.savedTab===value),onclick:()=>{activeListCleanup?.();state.savedTab=value;state.savedModel=null;savedPage();}},label));header.append(tabs);
       const pending=Object.keys(readLocal(ownKey('saveQueue'),{})).length;if(pending)header.append(button('Retry website sync ('+pending+')',()=>action(async()=>{await syncWebsiteSaves();if(seq===state.sequence)savedPage();})));
-      if(state.savedTab==='device'&&list.length)header.append(button('Sync device saves to website',()=>{const owner=accountContext();sheet('Sync saved posts',el('div',{},text('p','Copy '+list.length+' saved posts to your website folder? Your device copies stay available.'),button('Sync saved posts',e=>action(async()=>{if(!owner.current())throw new Error('Your account changed.');for(const post of list)queueWebsiteSave(post,true,owner.user);closeSheet();await syncWebsiteSaves();if(seq===state.sequence)savedPage();},e.currentTarget),'primary')));}));
+      if(state.savedTab==='device'&&list.length)header.append(button('Sync device saves to website',()=>{const owner=accountContext();sheet('Sync saved posts',el('div',{},text('p','Copy '+list.length+' saved posts to your website folder? Your device copies stay available.'),button('Sync saved posts',e=>action(async()=>{if(!owner.current())throw new Error('Your account changed.');queueWebsiteSaves(list,true,owner.user);closeSheet();await syncWebsiteSaves();if(seq===state.sequence)savedPage();},e.currentTarget),'primary')));}));
     }
     if(state.savedTab==='website'&&user){
       const results=el('div');replace(main,header,results);try{const r=await api('/api/v2/folder/get_folders.json',{community:'Win'});if(seq!==state.sequence||generation!==savedGeneration||state.username!==user||state.savedTab!=='website')return;
@@ -1038,8 +1180,8 @@
         return pagedItems(results,'/api/v2/folder/get_folder.json',{community:'Win',folder:selected},state.savedModel,()=>seq===state.sequence&&generation===savedGeneration&&state.page==='saved'&&state.username===user&&state.savedTab==='website'&&readLocal(ownKey('saveFolder'),'Patriot Reader')===selected,'content',item=>item.parent_id?commentSummary(item):postCard(item));
       }catch(error){if(seq===state.sequence&&generation===savedGeneration)replace(results,text('p',error.message,'empty'),button('Retry',savedPage));}return;
     }
-    replace(main,header,...list.map(p=>postCard(p)));if(!list.length)main.append(text('p','Use the bookmark icon on a post to save it here.','empty'));
-    if(user){const guest=readLocal(ownKey('bookmarks',''),[]);if(guest.length)main.append(el('section',{class:'section'},text('h2','Saved while signed out')),...guest.map(p=>postCard(p,false,'')));}
+    replace(main,header,...list.map(p=>deviceSavedCard(p)));if(!list.length)main.append(text('p','Use the bookmark icon on a post to save it here.','empty'));
+    if(user){const guest=readLocal(ownKey('bookmarks',''),[]);if(guest.length)main.append(el('section',{class:'section'},text('h2','Saved while signed out')),...guest.map(p=>deviceSavedCard(p,'')));}
   }
   function searchPage(){
     const input=el('input',{type:'search',placeholder:state.site===C.SCORED?(C.scoredFeedView(state.community)?'Search Scored':'Search c/'+state.community):'Search TheDonald','aria-label':'Search posts'});input.value=state.query||'';
@@ -1084,7 +1226,7 @@
     if(!state.inboxModel||state.inboxModel.tab!==tab)state.inboxModel={tab,items:tab==='unread'?Object.values(readLocal(ownKey('unreadMessages'),{})):[],page:0,more:true};
     return pagedItems(results,'/api/v2/message/messages.json',{type:tab},state.inboxModel,()=>seq===state.sequence&&state.page==='inbox'&&state.username===user&&state.inboxTab===tab,'messages',messagePreview,messageKey);
   }
-  function openMessage(message){state.message=message;return navigate('message');}
+  function openMessage(message){return navigate('message',true,()=>{state.message=message;});}
   async function messagePage(){const seq=state.sequence,owner=accountContext(),m=state.message;if(!owner.user){requireLogin();return;}loading('Loading conversation…');
     try{const r=await api('/api/v2/message/message.json',{id:m.conversation_id||m.id});if(seq!==state.sequence||!owner.current())return;
       const messages=r.data.messages||[];replace(main,el('section',{class:'section'},text('h1',m.subject||'Conversation')));
@@ -1092,22 +1234,36 @@
       const latest=messages.at(-1)||m;main.append(el('section',{class:'section'},button('Reply',()=>composeMessage(latest),'comment-entry')));markMessageRead(m);
     }catch(error){if(seq===state.sequence&&owner.current())failure(error,messagePage);}
   }
+  const messageWrites=new Set();
   function composeMessage(parent){if(!state.username){requireLogin();return;}
     const owner=accountContext(),page=state.sequence,key=ownKey('messageDraft:'+String(parent?.conversation_id||parent?.id||'new')),draft=readLocal(key,{recipient:'',subject:'',content:''});
     const journalKey=key+':pending',pendingSend=readLocal(journalKey,null);
-    if(pendingSend){sheet('Check the previous message',el('div',{},text('p',pendingSend.stage==='sent'?'The message was sent. Resolve this saved sending record before starting another.':'Sending was not confirmed. Check Sent before trying again.'),button('Open Sent',()=>{closeSheet();state.inboxTab='sent';state.inboxModel=null;navigate('inbox');}),button('Checked Sent — allow another send',()=>{if(!owner.current())return;durable(journalKey,null);closeSheet();composeMessage(parent);})));return;}
+    if(pendingSend){
+      const sending=messageWrites.has(journalKey);
+      const info=sending?'This message is still sending. Wait for it to finish.':pendingSend.stage==='sent'?'The message was sent. Resolve this saved sending record before starting another.':'Sending was not confirmed. Check Sent before trying again.';
+      const box=el('div',{},text('p',info),button('Open Sent',()=>{closeSheet();state.inboxTab='sent';state.inboxModel=null;navigate('inbox');}));
+      if(!sending)box.append(button('Checked Sent — allow another send',e=>action(()=>{
+        if(!owner.current()||messageWrites.has(journalKey))return;
+        durable(journalKey,null);closeSheet();composeMessage(parent);
+      },e.currentTarget)));
+      sheet('Check the previous message',box);return;
+    }
     const box=el('div'),recipient=el('input',{'aria-label':'Recipient',placeholder:'Username'}),subject=el('input',{'aria-label':'Subject',placeholder:'Subject',maxlength:300}),body=el('textarea',{'aria-label':'Message',placeholder:'Write your message…'});recipient.value=draft.recipient;subject.value=draft.subject;body.value=draft.content;
     function save(){draft.recipient=recipient.value;draft.subject=subject.value;draft.content=body.value;remember(key,draft);}recipient.oninput=subject.oninput=body.oninput=save;
     if(!parent)box.append(recipient,subject);box.append(body);const status=text('p','Draft saved on this device.','muted');status.dataset.draftKey=key;status.dataset.savedLabel='Draft saved on this device.';box.append(status);
     const token=sheet(parent?'Reply to message':'New message',box);
     box.append(button('Send message',e=>action(async()=>{
       if(!owner.current())throw new Error('Your account changed.');if(!body.value.trim())throw new Error('Write a message first.');if(!parent&&!/^[A-Za-z0-9_-]{1,64}$/.test(recipient.value.trim()))throw new Error('Enter a valid username.');if(!parent&&!subject.value.trim())throw new Error('Add a subject.');
-      if(readLocal(journalKey,null))throw new Error('Check Sent before sending this message again.');
+      if(messageWrites.has(journalKey)||readLocal(journalKey,null))throw new Error('Check Sent before sending this message again.');
       const params=parent?{parentId:parent.id,content:body.value,liability:true}:{recipient:recipient.value.trim(),subject:subject.value.trim(),content:body.value,liability:true};
       if(!remember(key,draft))throw new Error('Could not save the draft. Keep the app open and retry saving first.');
-      const revision=store.revision(key);durable(journalKey,{stage:'sending',at:Date.now()});
-      try{await api('/api/v2/action/create_message',params,'POST',owner.user,owner.site);durable(journalKey,{stage:'sent',at:Date.now()});const unchanged=store.revision(key)===revision;clearRevision(key,revision);durable(journalKey,null);if(owner.current()){toast('Message sent.');if(unchanged&&ownsSheet(token)&&page===state.sequence){closeSheet();state.inboxModel=null;if(parent&&state.page==='message')messagePage();}}}
+      const revision=store.revision(key);
+      try{durable(journalKey,{stage:'sending',at:Date.now()});}
+      catch(error){remember(journalKey,null);throw error;}
+      messageWrites.add(journalKey);
+      try{await api('/api/v2/action/create_message',params,'POST',owner.user,owner.site);durable(journalKey,{stage:'sent',at:Date.now()});const unchanged=store.revision(key)===revision;if(unchanged)durable(key,null);durable(journalKey,null);if(owner.current()){toast('Message sent.');if(unchanged&&ownsSheet(token)&&page===state.sequence){closeSheet();state.inboxModel=null;if(parent&&state.page==='message')messagePage();}}}
       catch(error){throw new Error(error.message+' Check Sent before sending again if the result is uncertain.');}
+      finally{messageWrites.delete(journalKey);}
     },e.currentTarget),'primary'));storageStatus();
   }
   function settingsPage(){const box=el('section',{class:'section'},text('h1','Settings'));
@@ -1127,9 +1283,14 @@
     toggle('Autoplay video on unmetered connections','autoplay','Off by default. Uses your last volume and mute setting.');toggle('Preload nearby images on unmetered connections','preload','Never preloads videos.');toggle('New downloads only on unmetered connections','wifiDownloads','Applies to new transfers. Existing downloads keep their original network policy.');
     selectSetting('Reader cache limit','cacheMb',[[16,'16 MB'],[64,'64 MB'],[128,'128 MB'],[256,'256 MB']],'Limits cached posts and image previews; these expire after seven days. Saved files and drafts are separate.');
     let usageGeneration=0;const usage=text('p','Checking storage…','muted');box.append(el('div',{class:'setting'},usage,button('Clear temporary cache',e=>action(async()=>{const generation=++usageGeneration,r=await rpc('clearCache');if(generation!==usageGeneration||!usage.isConnected)return;usage.textContent=r.complete===false||r.bytes>0||r.bytes<0?'Some cached data could not be removed'+(r.sizeKnown===false||r.bytes<0?'':` (${(r.bytes/1048576).toFixed(1)} MB left)`)+'. Retry when storage is available.':'Temporary cache cleared. Downloads, drafts and login are preserved.';},e.currentTarget),'secondary')));rpc('cacheInfo').then(r=>{if(!usageGeneration&&usage.isConnected)usage.textContent=r.sizeKnown===false||r.bytes<0?'Cache usage unavailable.':`Reader cache: ${(r.bytes/1048576).toFixed(1)} MB`;}).catch(()=>{if(!usageGeneration&&usage.isConnected)usage.textContent='Cache usage unavailable.';});
-    box.append(el('div',{class:'setting'},text('h2','Account'),text('p',state.username?'Signed in as '+state.username:'Browsing without an account','muted'),button(state.username?'Sign out':'Sign in',()=>state.username?sheet('Sign out?',el('div',{},text('p','This removes the saved login. Your downloads and account-specific drafts remain on this device.'),button('Sign out',()=>action(async()=>{await rpc('logout');closeSheet();accountChanged('');}),'primary'))):action(()=>rpc('login')))));
+    async function clearLogin(reset=false){
+      const result=await rpc('logout');if(!reset)closeSheet();accountChanged('');
+      if(result?.websiteCleanupPending)toast('Reader sign-out complete. Website sign-out will retry before your next sign-in.');
+      else if(reset)toast('Saved login reset. Your drafts and downloads are unchanged.');
+    }
+    box.append(el('div',{class:'setting'},text('h2','Account'),text('p',state.username?'Signed in as '+state.username:'Browsing without an account','muted'),button(state.username?'Sign out':'Sign in',()=>state.username?sheet('Sign out?',el('div',{},text('p','This removes the saved login. Your downloads and account-specific drafts remain on this device.'),button('Sign out',()=>action(()=>clearLogin()),'primary'))):action(()=>rpc('login')))));
     if(state.username)box.append(el('div',{class:'setting'},button('Blocked users',blockedUsers)));
-    if(state.sessionNeedsReset)box.append(el('div',{class:'notice'},text('p','Your saved login could not be read. Reset only the login to sign in again; drafts and downloads are kept.'),button('Reset saved login',()=>action(async()=>{await rpc('logout');state.sessionNeedsReset=false;accountChanged('');toast('Saved login reset. Your drafts and downloads are unchanged.');}),'primary')));
+    if(state.sessionNeedsReset)box.append(el('div',{class:'notice'},text('p','Your saved login could not be read. Reset only the login to sign in again; drafts and downloads are kept.'),button('Reset saved login',()=>action(()=>clearLogin(true)),'primary')));
     replace(main,box);}
   function downloadVersion(item){return item.contentVersion?String(item.contentVersion):item.status===8?'legacy:'+String(item.bytes??'')+':'+String(item.total??''):'';}
   function downloadArgs(item){return {downloadId:item.id,...(item.contentVersion?{contentVersion:item.contentVersion}:{})};}

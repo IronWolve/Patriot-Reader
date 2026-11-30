@@ -133,7 +133,7 @@
   async function publish(draft, services, existing) {
     if(existing)throw new Error('Resolve the previous publishing attempt before posting again.');
     const params=validateDraft(draft);
-    const journal={stage:'submitting',site:draft.site||PATRIOTS,community:params.community,title:params.title,flair:draft.flair||null,at:Date.now()};
+    const journal={stage:'submitting',publishId:draft.publishId,site:draft.site||PATRIOTS,community:params.community,title:params.title,flair:draft.flair||null,at:Date.now()};
     services.remember(journal);
     let created;
     try {created=await services.create(params);}

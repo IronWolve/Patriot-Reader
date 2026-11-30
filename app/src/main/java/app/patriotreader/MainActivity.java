@@ -45,6 +45,12 @@ public final class MainActivity extends Activity {
     private View fullScreen; private WebChromeClient.CustomViewCallback fullScreenCallback;
     private String websiteRequestId;
     private boolean loginMode, loginProbeBusy, activityPaused;
+    private static final String[] LOGIN_ORIGINS={Policy.SITE,"https://www.patriots.win",Policy.SCORED,"https://www.scored.co"};
+    private static final Set<MainActivity> activities=Collections.newSetFromMap(new WeakHashMap<>());
+    private static MainActivity signOutOwner;
+    private static boolean websiteLoginCleared;
+    private WebView signOutView;
+    private Runnable signOutTimeout;
     private long websiteGeneration, nextLoginAttempt;
     private String signInScript;
     private TextView websiteStatus;
@@ -59,6 +65,7 @@ public final class MainActivity extends Activity {
 
     @Override public void onCreate(Bundle state){
         super.onCreate(state);
+        activities.add(this);
         uploadResults=UploadResults.get(this);fileObserver=new WeakReference<>(this);
         if(Policy.readerLink(getIntent().getDataString()))pendingReaderLink=getIntent().getDataString();
         recoverFileOperation();
@@ -68,7 +75,13 @@ public final class MainActivity extends Activity {
         root.setOnApplyWindowInsetsListener((v,insets)->{v.setPadding(insets.getSystemWindowInsetLeft(),insets.getSystemWindowInsetTop(),insets.getSystemWindowInsetRight(),insets.getSystemWindowInsetBottom());return insets;});
         setContentView(root);vault=new Vault(this);cache=new CacheStore(new File(getCacheDir(),"reader"));api=new ApiClient(vault,cache);
         workers.execute(()->cache.setLimit(Math.max(16,Math.min(256,settings().optLong("cacheMb",64)))*1024L*1024L));
-        reader=new WebView(this);configure(reader);root.addView(reader,new FrameLayout.LayoutParams(-1,-1));
+        createReader();
+        ConnectivityManager cm=(ConnectivityManager)getSystemService(CONNECTIVITY_SERVICE);
+        networkCallback=new ConnectivityManager.NetworkCallback(){@Override public void onCapabilitiesChanged(Network network,NetworkCapabilities caps){event("metered",!caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED));}};
+        cm.registerDefaultNetworkCallback(networkCallback);
+    }
+    private void createReader(){
+        reader=new WebView(this);configure(reader);root.addView(reader,0,new FrameLayout.LayoutParams(-1,-1));
         reader.setWebViewClient(new WebViewClient(){
             @Override public WebResourceResponse shouldInterceptRequest(WebView view,WebResourceRequest request){
                 Uri u=request.getUrl();String url=u.toString();
@@ -91,19 +104,24 @@ public final class MainActivity extends Activity {
                 if(Policy.ORIGIN.equals(req.getUrl().getScheme()+"://"+req.getUrl().getHost()))return false;
                 if(req.isForMainFrame())external(req.getUrl().toString());return true;
             }
-            @Override public void onPageStarted(WebView view,String url,android.graphics.Bitmap icon){requestGate.reset();if(port!=null){port.close();port=null;}}
+            @Override public void onPageStarted(WebView view,String url,android.graphics.Bitmap icon){if(view==reader){requestGate.reset();closeReaderPort();}}
             @Override public void onPageFinished(WebView view,String url){
-                if(!url.equals(Policy.ORIGIN+"/index.html"))return;
+                if(view!=reader||port!=null||!url.equals(Policy.ORIGIN+"/index.html"))return;
                 WebMessagePort[] ports=reader.createWebMessageChannel();port=ports[0];
-                port.setWebMessageCallback(new WebMessagePort.WebMessageCallback(){@Override public void onMessage(WebMessagePort p,WebMessage message){dispatch(message.getData());}});
+                port.setWebMessageCallback(new WebMessagePort.WebMessageCallback(){@Override public void onMessage(WebMessagePort p,WebMessage message){if(p==port)dispatch(message.getData());}});
                 reader.postWebMessage(new WebMessage("reader-connect",new WebMessagePort[]{ports[1]}),Uri.parse(Policy.ORIGIN));
+            }
+            @Override public boolean onRenderProcessGone(WebView view,RenderProcessGoneDetail detail){
+                if(view==reader){
+                    reader=null;discardFullScreen();requestGate.reset();closeReaderPort();
+                    root.removeView(view);view.destroy();
+                    main.post(()->{if(reader==null&&!activityPaused&&!isFinishing()&&!isDestroyed())createReader();});
+                }
+                return true;
             }
         });
         reader.setWebChromeClient(mediaChrome());
         reader.loadUrl(Policy.ORIGIN+"/index.html");
-        ConnectivityManager cm=(ConnectivityManager)getSystemService(CONNECTIVITY_SERVICE);
-        networkCallback=new ConnectivityManager.NetworkCallback(){@Override public void onCapabilitiesChanged(Network network,NetworkCapabilities caps){event("metered",!caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED));}};
-        cm.registerDefaultNetworkCallback(networkCallback);
     }
     private void configure(WebView v){
         WebSettings s=v.getSettings();s.setJavaScriptEnabled(true);s.setDomStorageEnabled(true);s.setAllowFileAccess(false);s.setAllowContentAccess(false);
@@ -111,6 +129,7 @@ public final class MainActivity extends Activity {
         s.setSupportZoom(true);s.setBuiltInZoomControls(true);s.setDisplayZoomControls(false);
         CookieManager.getInstance().setAcceptThirdPartyCookies(v,false);v.setBackgroundColor(Color.rgb(21,23,25));
     }
+    private void closeReaderPort(){if(port!=null){port.close();port=null;}}
     private WebChromeClient mediaChrome(){return new WebChromeClient(){
         @Override public void onShowCustomView(View v,CustomViewCallback cb){if(fullScreen!=null){cb.onCustomViewHidden();return;}fullScreen=v;fullScreenCallback=cb;root.addView(v,new FrameLayout.LayoutParams(-1,-1));getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);}
         @Override public void onHideCustomView(){hideFullScreen();}
@@ -201,10 +220,10 @@ public final class MainActivity extends Activity {
             if(op.equals("copyText")){String value=a.getString("text");if(value.length()>500000)throw new IOException("Too much text to copy at once. Keep the app open, free storage and use Retry save.");((ClipboardManager)getSystemService(CLIPBOARD_SERVICE)).setPrimaryClip(ClipData.newPlainText("Patriot Reader",value));reply(id,new JSONObject(),null);return;}
             if(op.equals("takeLink")){String url=pendingReaderLink;pendingReaderLink=null;reply(id,new JSONObject().put("url",url==null?"":url),null);return;}
             if(op.equals("dismissNotice")){getSharedPreferences("operations",0).edit().remove("notice").commit();reply(id,new JSONObject(),null);return;}
-            if(op.equals("settings")){settingsWrites.execute(()->{try{if(!getSharedPreferences("reader",0).edit().putString("settings",a.toString()).commit())throw new IOException("Could not save settings. Please retry.");cache.setLimit(Math.max(16,Math.min(256,a.optInt("cacheMb",64)))*1024L*1024L);main.post(()->{if(!isDestroyed())reader.getSettings().setMediaPlaybackRequiresUserGesture(!a.optBoolean("autoplay",false));});reply(id,a,null);}catch(Exception e){reply(id,null,safeError(e));}});return;}
+            if(op.equals("settings")){settingsWrites.execute(()->{try{if(!getSharedPreferences("reader",0).edit().putString("settings",a.toString()).commit())throw new IOException("Could not save settings. Please retry.");cache.setLimit(Math.max(16,Math.min(256,a.optInt("cacheMb",64)))*1024L*1024L);main.post(()->{if(reader!=null&&!isDestroyed())reader.getSettings().setMediaPlaybackRequiresUserGesture(!a.optBoolean("autoplay",false));});reply(id,a,null);}catch(Exception e){reply(id,null,safeError(e));}});return;}
             if(op.equals("exit")){moveTaskToBack(true);reply(id,new JSONObject(),null);return;}
             if(op.equals("manageDownloads")){startActivity(new Intent(DownloadManager.ACTION_VIEW_DOWNLOADS));reply(id,new JSONObject(),null);return;}
-            if(op.equals("clearCache")){workers.execute(()->{long bytes=cache.clear();thumbnails.evictAll();main.post(()->{try{if(!isDestroyed())reader.clearCache(true);reply(id,new JSONObject().put("bytes",Math.max(0,bytes)).put("sizeKnown",bytes>=0).put("complete",bytes==0).put("webViewCleared",!isDestroyed()),null);}catch(Exception e){reply(id,null,safeError(e));}});});return;}
+            if(op.equals("clearCache")){workers.execute(()->{long bytes=cache.clear();thumbnails.evictAll();main.post(()->{try{boolean live=reader!=null&&!isDestroyed();if(live)reader.clearCache(true);reply(id,new JSONObject().put("bytes",Math.max(0,bytes)).put("sizeKnown",bytes>=0).put("complete",bytes==0).put("webViewCleared",live),null);}catch(Exception e){reply(id,null,safeError(e));}});});return;}
             if(op.equals("openDownload")||op.equals("copyDownload")||op.equals("share")){
                 if(op.equals("share")&&!a.has("downloadId")){share(a);reply(id,new JSONObject(),null);return;}
                 workers.execute(()->{try(DownloadStore.Source source=downloadsStore().open(a.getLong("downloadId"))){
@@ -220,6 +239,7 @@ public final class MainActivity extends Activity {
                 }catch(Exception e){reply(id,null,safeError(e));}});return;
             }
             if(op.equals("login")||op.equals("website")){openWebsite(op.equals("login")?site+"/login":a.optString("url",site),id,op.equals("login"));return;}
+            if(op.equals("logout")){signOut(id,null);return;}
             if(op.equals("fileOperationStatus")){reply(id,fileOperationStatus(),null);return;}
             if(op.equals("cancelFileOperation")){cancelFileOperation(a.getString("operationId"));reply(id,fileOperationStatus(),null);return;}
             if(op.equals("upload")){chooseUpload(id,a.optString("expectedUser",""),site,a.optString("operationId",""));return;}
@@ -236,7 +256,6 @@ public final class MainActivity extends Activity {
                     case "truthPost":result=api.truthPost(a.getString("id"));break;
                     case "cacheInfo":result=new JSONObject().put("bytes",cache.size());break;
 
-                    case "logout":vault.clear(site);main.post(()->{clearSiteBrowser(Policy.SITE);clearSiteBrowser("https://www.patriots.win");clearSiteBrowser(Policy.SCORED);clearSiteBrowser("https://www.scored.co");});result=new JSONObject();break;
                     case "download":result=download(a);break;
                     case "downloads":result=downloadsStore().list(a.optBoolean("validateCompleted",true));break;
                     case "cancelDownload":cancelDownload(a.getLong("downloadId"));result=downloads();break;
@@ -254,7 +273,12 @@ public final class MainActivity extends Activity {
     private void event(String name,Object value){main.post(()->{try{if(port!=null)port.postMessage(new WebMessage(new JSONObject().put("event",name).put("data",value).toString()));}catch(Exception ignored){}});}
     private void openWebsite(String url,String requestId,boolean forLogin){
         if(!(forLogin?Policy.site(url):Policy.https(url))){if(requestId!=null)reply(requestId,null,"Unsupported website address.");return;}
+        if(signOutOwner!=null){websiteFailure(requestId,"Website sign-out is still in progress.");return;}
+        if(Policy.site(url)&&websiteCleanupPending()){
+            signOut(requestId,()->openWebsite(url,requestId,forLogin));return;
+        }
         if(websitePanel!=null){reply(requestId,null,"Close the current website view first.");return;}
+        if(reader==null){reply(requestId,null,"The reader is restarting. Try again.");return;}
         reader.evaluateJavascript("window.ReaderPause && window.ReaderPause()",null);websiteRequestId=requestId;websiteGeneration++;loginMode=forLogin;if(forLogin)loginSite=Policy.siteOrigin(url);loginProbeBusy=false;nextLoginAttempt=0;
         try{signInScript=new String(ApiClient.read(getAssets().open("signin.js"),16384),"UTF-8");}
         catch(Exception error){loginMode=false;websiteRequestId=null;reply(requestId,null,"Could not open sign-in. Please reopen the app.");return;}
@@ -267,15 +291,19 @@ public final class MainActivity extends Activity {
         website=new WebView(this);configure(website);website.setWebChromeClient(mediaChrome());websitePanel.addView(website,new LinearLayout.LayoutParams(-1,0,1));root.addView(websitePanel,new FrameLayout.LayoutParams(-1,-1));
         website.setWebViewClient(new WebViewClient(){
             @Override public void onPageFinished(WebView view,String loadedUrl){if(view==website){if(websiteStatus!=null)websiteStatus.setText(loginMode&&loginSite.equals(Policy.siteOrigin(loadedUrl))?"Sign in to "+Uri.parse(loginSite).getHost():Uri.parse(loadedUrl).getHost());if(loginMode){main.removeCallbacks(signInPoll);main.post(signInPoll);}}}
-            @Override public boolean shouldOverrideUrlLoading(WebView view,WebResourceRequest r){String url=r.getUrl().toString();if(!loginMode&&r.isForMainFrame()&&Policy.readerLink(url)){external(url);return true;}return !Policy.https(url);}
+            @Override public boolean shouldOverrideUrlLoading(WebView view,WebResourceRequest r){String url=r.getUrl().toString();if(r.isForMainFrame()&&Policy.site(url)&&websiteCleanupPending())return true;if(!loginMode&&r.isForMainFrame()&&Policy.readerLink(url)){external(url);return true;}return !Policy.https(url);}
             @Override public WebResourceResponse shouldInterceptRequest(WebView view,WebResourceRequest r){
                 String h=r.getUrl().getHost();if(!settings().optBoolean("showAds",false)&&h!=null&&(h.equals("ads.scored.co")||h.endsWith(".adskeeper.com")||h.endsWith(".whizzco.com")||h.equals("www.googletagmanager.com")||h.endsWith(".google-analytics.com")))return empty();return null;
+            }
+            @Override public boolean onRenderProcessGone(WebView view,RenderProcessGoneDetail detail){
+                if(view==website){discardFullScreen();closeWebsite("The website stopped. Open it again to retry.",false);}
+                return true;
             }
         });
         CookieManager.getInstance().setCookie(forLogin?loginSite:Policy.siteOrigin(url).isEmpty()?selectedSite():Policy.siteOrigin(url),"forcePlatform=mobile; Path=/; Secure; SameSite=Lax");website.loadUrl(url);
         close.setOnClickListener(v->closeWebsite());
     }
-    private boolean currentLogin(WebView view,long generation){return loginMode&&website==view&&websiteGeneration==generation&&!activityPaused&&loginSite.equals(Policy.siteOrigin(view.getUrl()));}
+    private boolean currentLogin(WebView view,long generation){return loginMode&&website==view&&websiteGeneration==generation&&!activityPaused&&!websiteCleanupPending()&&loginSite.equals(Policy.siteOrigin(view.getUrl()));}
     private void probeSignIn(){
         if(loginProbeBusy||SystemClock.uptimeMillis()<nextLoginAttempt||website==null||!Policy.site(website.getUrl()))return;
         final WebView view=website;final long generation=websiteGeneration;final String origin=loginSite;loginProbeBusy=true;
@@ -293,7 +321,7 @@ public final class MainActivity extends Activity {
                     // changing accounts must not let a stale validation replace the login.
                     view.evaluateJavascript(signInScript,latest->{
                         if(!currentLogin(view,generation)){if(websiteGeneration==generation)loginProbeBusy=false;return;}
-                        if(!raw.equals(latest)){loginProbeBusy=false;websiteStatus.setText("Sign in to patriots.win");return;}
+                        if(!raw.equals(latest)){loginProbeBusy=false;websiteStatus.setText("Sign in to "+Uri.parse(loginSite).getHost());return;}
                         try{vault.save(origin,auth.put("username",profile.getString("username")));String id=websiteRequestId;websiteRequestId=null;closeWebsite();reply(id,profile,null);event("account",profile);}
                         catch(Exception e){loginFailed(view,generation);}
                     });
@@ -302,12 +330,108 @@ public final class MainActivity extends Activity {
         });
     }
     private void loginFailed(WebView view,long generation){if(websiteGeneration!=generation)return;loginProbeBusy=false;nextLoginAttempt=SystemClock.uptimeMillis()+10000;if(currentLogin(view,generation))websiteStatus.setText("Couldn’t confirm sign-in. Retrying…");}
-    private void clearSiteBrowser(String site){
-        CookieManager cookies=CookieManager.getInstance();String values=cookies.getCookie(site);
-        if(values!=null)for(String pair:values.split(";")){String name=pair.split("=",2)[0].trim();if(!name.isEmpty()){cookies.setCookie(site,name+"=; Max-Age=0; Path=/; Secure");cookies.setCookie(site,name+"=; Max-Age=0; Domain="+Uri.parse(site).getHost()+"; Path=/; Secure");}}
-        WebStorage.getInstance().deleteOrigin(site);cookies.flush();
+    private boolean websiteCleanupPending(){return !websiteLoginCleared&&vault.shouldClearWebsiteLogin();}
+    private void signOut(String id,Runnable afterCleanup){
+        if(signOutOwner!=null){reply(id,null,"Website sign-out is still in progress.");return;}
+        websiteLoginCleared=false;
+        try{vault.clear(Policy.SITE);}catch(Exception error){reply(id,null,safeError(error));return;}
+        signOutOwner=this;
+        for(MainActivity activity:new ArrayList<>(activities)){
+            if(activity.website!=null){activity.hideFullScreen();activity.closeWebsite();}
+            if(activity!=this)activity.event("account",new JSONObject());
+        }
+        signOutTimeout=()->finishSignOut(id,afterCleanup,false);
+        main.postDelayed(signOutTimeout,20000);
+        clearLoginOrigin(0,id,afterCleanup);
     }
-    private void closeWebsite(){websiteGeneration++;loginMode=false;loginProbeBusy=false;main.removeCallbacks(signInPoll);if(website!=null){website.stopLoading();website.destroy();website=null;}if(websitePanel!=null){root.removeView(websitePanel);websitePanel=null;}websiteStatus=null;CookieManager.getInstance().flush();if(websiteRequestId!=null){reply(websiteRequestId,new JSONObject(),null);websiteRequestId=null;}}
+    private void clearLoginOrigin(int index,String id,Runnable afterCleanup){
+        if(index==LOGIN_ORIGINS.length){
+            boolean cleared=false;
+            try{
+                CookieManager cookies=CookieManager.getInstance();boolean empty=true;
+                for(String origin:LOGIN_ORIGINS){
+                    for(String path:Arrays.asList("/","/login","/api","/api/v2","/api/v2/user","/api/v2/user/login"))
+                        empty&=expireLoginCookies(cookies,origin,path);
+                }
+                cookies.flush();
+                cleared=empty;
+            }catch(Exception ignored){}
+            finishSignOut(id,afterCleanup,cleared);return;
+        }
+        String origin=LOGIN_ORIGINS[index];
+        try{
+            WebView view=new WebView(this);signOutView=view;
+            configure(view);view.getSettings().setBlockNetworkLoads(true);
+            view.setWebViewClient(new WebViewClient(){
+                @Override public void onPageFinished(WebView page,String url){
+                    if(signOutView!=view)return;
+                    String script="(()=>{if(window.origin!=="+JSONObject.quote(origin)+")return false;"
+                        +"localStorage.removeItem('api_key');localStorage.removeItem('api_secret');"
+                        +"return localStorage.getItem('api_key')===null&&localStorage.getItem('api_secret')===null;})()";
+                    view.evaluateJavascript(script,value->{
+                        if(signOutView!=view)return;
+                        disposeSignOutView();
+                        if("true".equals(value))clearLoginOrigin(index+1,id,afterCleanup);
+                        else finishSignOut(id,afterCleanup,false);
+                    });
+                }
+                @Override public boolean onRenderProcessGone(WebView page,RenderProcessGoneDetail detail){
+                    if(signOutView==view)finishSignOut(id,afterCleanup,false);
+                    return true;
+                }
+            });
+            // An inert document gets the site's origin without fetching or running site code.
+            view.loadDataWithBaseURL(origin+"/","<!doctype html><title></title>","text/html","UTF-8",origin+"/");
+        }catch(RuntimeException unavailable){finishSignOut(id,afterCleanup,false);}
+    }
+    private boolean expireLoginCookies(CookieManager cookies,String origin,String path){
+        String url=origin+path,values=cookies.getCookie(url);
+        if(values==null||values.isEmpty())return true;
+        String host=Uri.parse(origin).getHost();String parent=host.startsWith("www.")?host.substring(4):host;
+        for(String pair:values.split(";")){
+            String name=pair.split("=",2)[0].trim();if(name.isEmpty())continue;
+            String deletion=name+"=; Max-Age=0; Path="+path+"; Secure; HttpOnly";
+            cookies.setCookie(url,deletion);cookies.setCookie(url,deletion+"; Domain="+host);
+            if(!parent.equals(host))cookies.setCookie(url,deletion+"; Domain="+parent);
+        }
+        String remaining=cookies.getCookie(url);return remaining==null||remaining.isEmpty();
+    }
+    private void disposeSignOutView(){
+        WebView view=signOutView;signOutView=null;if(view!=null)view.destroy();
+    }
+    private void abandonSignOut(){
+        if(signOutOwner!=this)return;
+        signOutOwner=null;if(signOutTimeout!=null)main.removeCallbacks(signOutTimeout);signOutTimeout=null;disposeSignOutView();
+    }
+    private void finishSignOut(String id,Runnable afterCleanup,boolean cleared){
+        if(signOutOwner!=this)return;
+        abandonSignOut();
+        // Keep the vault's marker until a new login commits. WebView provides no durable local-storage flush.
+        websiteLoginCleared=cleared;
+        if(id!=null&&requestGate.currentId(id)==null)return;
+        if(afterCleanup!=null){
+            if(cleared)afterCleanup.run();
+            else websiteFailure(id,"Website sign-out is incomplete. Retry before signing in.");
+        }else reply(id,new JSONObject(Collections.singletonMap("websiteCleanupPending",!cleared)),null);
+    }
+    private void websiteFailure(String id,String error){
+        if(id!=null)reply(id,null,error);
+        else Toast.makeText(this,error,Toast.LENGTH_SHORT).show();
+    }
+    private void closeWebsite(){closeWebsite(null,true);}
+    private void closeWebsite(String error,boolean stopLoading){
+        websiteGeneration++;loginMode=false;loginProbeBusy=false;main.removeCallbacks(signInPoll);
+        if(website!=null){
+            WebView view=website;website=null;
+            if(stopLoading)view.stopLoading();
+            if(view.getParent() instanceof ViewGroup)((ViewGroup)view.getParent()).removeView(view);
+            view.destroy();
+        }
+        if(websitePanel!=null){root.removeView(websitePanel);websitePanel=null;}
+        websiteStatus=null;CookieManager.getInstance().flush();
+        if(websiteRequestId!=null){reply(websiteRequestId,new JSONObject(),error);websiteRequestId=null;}
+        else if(error!=null)Toast.makeText(this,error,Toast.LENGTH_SHORT).show();
+    }
     private void notice(String message){getSharedPreferences("operations",0).edit().putString("notice",message).commit();event("notice",message);}
     private static void closeQuietly(AutoCloseable resource){try{resource.close();}catch(Exception ignored){}}
     private static void runCancellation(List<Runnable> hooks){for(int i=hooks.size()-1;i>=0;i--){Runnable hook=hooks.get(i);try{fileCancellation.execute(()->{try{hook.run();}catch(Exception ignored){}});}catch(RejectedExecutionException busy){/* Keep ownership; a provider may itself be blocking cancellation. */}}}
@@ -500,16 +624,31 @@ public final class MainActivity extends Activity {
     }
     private void openX(String url){
         if(!Policy.xPost(url))return;
-        reader.evaluateJavascript("window.ReaderPause && window.ReaderPause()",null);
+        if(reader!=null)reader.evaluateJavascript("window.ReaderPause && window.ReaderPause()",null);
         Intent intent=new Intent(Intent.ACTION_VIEW,Uri.parse(url)).setPackage("com.twitter.android");
         try{startActivity(intent);}catch(ActivityNotFoundException|SecurityException error){external(url);}
     }
-    private void external(String url){if(!Policy.https(url))return;if(Policy.readerLink(url)){if(website!=null)closeWebsite();pendingReaderLink=url;event("link",url);return;}if(websitePanel==null){reader.evaluateJavascript("window.ReaderPause && window.ReaderPause()",null);openWebsite(url,null,false);}else website.loadUrl(url);}
+    private void external(String url){if(!Policy.https(url))return;if(Policy.readerLink(url)){if(website!=null)closeWebsite();pendingReaderLink=url;event("link",url);return;}if(websitePanel==null)openWebsite(url,null,false);else if(!Policy.site(url)||!websiteCleanupPending())website.loadUrl(url);}
     @Override protected void onNewIntent(Intent intent){super.onNewIntent(intent);setIntent(intent);String url=intent.getDataString();if(Policy.readerLink(url)){if(website!=null)closeWebsite();pendingReaderLink=url;event("link",url);}}
-    private void hideFullScreen(){if(fullScreen!=null){root.removeView(fullScreen);fullScreen=null;fullScreenCallback.onCustomViewHidden();fullScreenCallback=null;getWindow().clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);}}
-    @Override public void onBackPressed(){if(fullScreen!=null){hideFullScreen();return;}if(website!=null){closeWebsite();return;}reader.evaluateJavascript("window.ReaderBack && window.ReaderBack()",null);}
-    @Override protected void onResume(){super.onResume();activityPaused=false;if(reader!=null)reader.onResume();if(website!=null)website.onResume();if(loginMode){main.removeCallbacks(signInPoll);main.post(signInPoll);}event("downloadsChanged",true);}
+    private void hideFullScreen(){WebChromeClient.CustomViewCallback callback=fullScreenCallback;discardFullScreen();if(callback!=null)callback.onCustomViewHidden();}
+    private void discardFullScreen(){if(fullScreen!=null){root.removeView(fullScreen);fullScreen=null;fullScreenCallback=null;getWindow().clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);}}
+    @Override public void onBackPressed(){if(fullScreen!=null){hideFullScreen();return;}if(website!=null){closeWebsite();return;}if(reader!=null)reader.evaluateJavascript("window.ReaderBack && window.ReaderBack()",null);}
+    @Override protected void onResume(){super.onResume();activityPaused=false;if(reader==null)createReader();reader.onResume();if(website!=null)website.onResume();if(loginMode){main.removeCallbacks(signInPoll);main.post(signInPoll);}event("downloadsChanged",true);}
     @Override protected void onPause(){activityPaused=true;main.removeCallbacks(signInPoll);super.onPause();if(reader!=null){reader.evaluateJavascript("window.ReaderPause && window.ReaderPause()",null);reader.onPause();}if(website!=null){website.evaluateJavascript("document.querySelectorAll(\"video,audio\").forEach(m=>m.pause())",null);website.onPause();}CookieManager.getInstance().flush();}
     @Override public void onConfigurationChanged(Configuration c){super.onConfigurationChanged(c);event("systemTheme",(c.uiMode&Configuration.UI_MODE_NIGHT_MASK)==Configuration.UI_MODE_NIGHT_YES);}
-    @Override protected void onDestroy(){websiteGeneration++;loginMode=false;main.removeCallbacks(signInPoll);if(networkCallback!=null)((ConnectivityManager)getSystemService(CONNECTIVITY_SERVICE)).unregisterNetworkCallback(networkCallback);if(port!=null)port.close();if(website!=null)website.destroy();if(reader!=null)reader.destroy();if(downloadStore!=null)downloadStore.detach(downloadListener);if(!fileWriting&&fileOperations.abandonable(fileToken)){clearPendingOperation(fileToken);finishFileOperation(fileToken);}workers.shutdown();requestGate.reset();super.onDestroy();}
+    @Override protected void onDestroy(){
+        activities.remove(this);abandonSignOut();
+        websiteGeneration++;loginMode=false;main.removeCallbacks(signInPoll);requestGate.reset();
+        if(networkCallback!=null)((ConnectivityManager)getSystemService(CONNECTIVITY_SERVICE)).unregisterNetworkCallback(networkCallback);
+        closeReaderPort();discardFullScreen();
+        if(website!=null){
+            WebView view=website;website=null;
+            if(view.getParent() instanceof ViewGroup)((ViewGroup)view.getParent()).removeView(view);
+            view.destroy();
+        }
+        if(reader!=null){WebView view=reader;reader=null;root.removeView(view);view.destroy();}
+        if(downloadStore!=null)downloadStore.detach(downloadListener);
+        if(!fileWriting&&fileOperations.abandonable(fileToken)){clearPendingOperation(fileToken);finishFileOperation(fileToken);}
+        workers.shutdown();super.onDestroy();
+    }
 }
